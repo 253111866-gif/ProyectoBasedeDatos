@@ -1,458 +1,742 @@
 import os
-import sqlite3
-import hashlib
-from datetime import datetime, timedelta
+import re
+import sys
+from datetime import datetime
+from PyQt6 import uic, QtWidgets, QtCore, QtGui
+from PyQt6.QtWidgets import QMessageBox, QTableWidgetItem, QFileDialog, QInputDialog
+
+from database_manager import DatabaseManager
+from excel_exporter import generar_reporte_excel
+from ticket_generator import generar_ticket_archivo
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "database", "negocio_belleza.db")
+UI_DIR = os.path.join(BASE_DIR, "ui")
+TICKETS_DIR = os.path.join(BASE_DIR, "tickets")
+EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
+COLOR_BAJO = QtGui.QColor("#E9D5FF")
+ROL_DUENO = "DUEÑO"
+PATRON_CANTIDAD = re.compile(r"^\s*(\d+)\s*\*\s*(.*)$")
 
 
-def hash_pass(texto):
-    return hashlib.sha256(texto.encode("utf-8")).hexdigest()
+def dinero(valor):
+    return f"${float(valor):,.2f}"
 
 
-def ahora():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def preparar_tabla(tabla, alto_fila=None):
+    tabla.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+    tabla.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+    tabla.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+    tabla.setAlternatingRowColors(True)
+    tabla.verticalHeader().setVisible(False)
+    tabla.horizontalHeader().setStretchLastSection(True)
+    if alto_fila:
+        tabla.verticalHeader().setDefaultSectionSize(alto_fila)
 
 
-def filtro_fecha(dias, campo):
-    if dias is None:
-        return "", []
-    if dias == 0:
-        return f" AND DATE({campo}) = ?", [datetime.now().strftime("%Y-%m-%d")]
-    desde = (datetime.now() - timedelta(days=dias)).strftime("%Y-%m-%d 00:00:00")
-    return f" AND {campo} >= ?", [desde]
+def llenar_tabla(tabla, encabezados, filas, datos=None, resaltar=None):
+    tabla.setColumnCount(len(encabezados))
+    tabla.setHorizontalHeaderLabels(encabezados)
+    tabla.setRowCount(len(filas))
+    for r, fila in enumerate(filas):
+        for c, valor in enumerate(fila):
+            item = QTableWidgetItem(str(valor))
+            if datos is not None:
+                item.setData(QtCore.Qt.ItemDataRole.UserRole, datos[r])
+            if resaltar and resaltar[r]:
+                item.setBackground(COLOR_BAJO)
+                fuente = item.font()
+                fuente.setBold(True)
+                item.setFont(fuente)
+            tabla.setItem(r, c, item)
+    tabla.resizeColumnsToContents()
 
 
-ESQUEMA = """
-CREATE TABLE IF NOT EXISTS categorias (
-    id_categoria INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre TEXT NOT NULL UNIQUE,
-    descripcion TEXT
-);
-CREATE TABLE IF NOT EXISTS proveedores (
-    id_proveedor INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre TEXT NOT NULL,
-    telefono TEXT,
-    correo TEXT,
-    direccion TEXT
-);
-CREATE TABLE IF NOT EXISTS productos (
-    id_producto INTEGER PRIMARY KEY AUTOINCREMENT,
-    codigo_sku TEXT NOT NULL UNIQUE,
-    nombre TEXT NOT NULL,
-    marca TEXT NOT NULL DEFAULT 'Genérica',
-    tono_presentacion TEXT NOT NULL DEFAULT 'Estándar',
-    descripcion TEXT,
-    precio_compra REAL NOT NULL DEFAULT 0 CHECK (precio_compra >= 0),
-    precio REAL NOT NULL CHECK (precio >= 0),
-    existencias INTEGER NOT NULL DEFAULT 0 CHECK (existencias >= 0),
-    stock_minimo INTEGER NOT NULL DEFAULT 5,
-    fecha_caducidad TEXT,
-    id_categoria INTEGER NOT NULL,
-    id_proveedor INTEGER NOT NULL,
-    activo INTEGER NOT NULL DEFAULT 1,
-    FOREIGN KEY (id_categoria) REFERENCES categorias(id_categoria),
-    FOREIGN KEY (id_proveedor) REFERENCES proveedores(id_proveedor)
-);
-CREATE TABLE IF NOT EXISTS productos_mayoreo (
-    id_mayoreo INTEGER PRIMARY KEY AUTOINCREMENT,
-    id_producto INTEGER NOT NULL UNIQUE,
-    precio_mayoreo REAL NOT NULL CHECK (precio_mayoreo >= 0),
-    cantidad_minima INTEGER NOT NULL DEFAULT 6 CHECK (cantidad_minima > 1),
-    activo INTEGER NOT NULL DEFAULT 1,
-    fecha_alta TEXT NOT NULL,
-    FOREIGN KEY (id_producto) REFERENCES productos(id_producto) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS clientes (
-    id_cliente INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre TEXT NOT NULL,
-    telefono TEXT,
-    correo TEXT UNIQUE,
-    direccion TEXT
-);
-CREATE TABLE IF NOT EXISTS usuarios (
-    id_usuario INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre_completo TEXT NOT NULL,
-    usuario TEXT NOT NULL UNIQUE,
-    contrasena TEXT NOT NULL,
-    rol TEXT NOT NULL DEFAULT 'VENDEDOR' CHECK (rol IN ('DUENO', 'VENDEDOR')),
-    horario_labor TEXT NOT NULL DEFAULT 'Lunes a Sábado 09:00 - 18:00',
-    activo INTEGER NOT NULL DEFAULT 1,
-    fecha_registro TEXT
-);
-CREATE TABLE IF NOT EXISTS pedidos (
-    id_pedido INTEGER PRIMARY KEY AUTOINCREMENT,
-    folio TEXT NOT NULL UNIQUE,
-    id_cliente INTEGER NOT NULL,
-    id_usuario INTEGER NOT NULL,
-    fecha TEXT NOT NULL,
-    estado TEXT NOT NULL DEFAULT 'Pagado',
-    forma_pago TEXT NOT NULL,
-    costo_envio REAL NOT NULL DEFAULT 0,
-    total REAL NOT NULL DEFAULT 0,
-    FOREIGN KEY (id_cliente) REFERENCES clientes(id_cliente),
-    FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario)
-);
-CREATE TABLE IF NOT EXISTS detalle_pedidos (
-    id_detalle INTEGER PRIMARY KEY AUTOINCREMENT,
-    id_pedido INTEGER NOT NULL,
-    id_producto INTEGER NOT NULL,
-    tipo_venta TEXT NOT NULL DEFAULT 'Menudeo' CHECK (tipo_venta IN ('Menudeo', 'Mayoreo')),
-    cantidad INTEGER NOT NULL CHECK (cantidad > 0),
-    precio_unitario REAL NOT NULL,
-    subtotal REAL NOT NULL,
-    FOREIGN KEY (id_pedido) REFERENCES pedidos(id_pedido) ON DELETE CASCADE,
-    FOREIGN KEY (id_producto) REFERENCES productos(id_producto)
-);
-CREATE TABLE IF NOT EXISTS movimientos_inventario (
-    id_movimiento INTEGER PRIMARY KEY AUTOINCREMENT,
-    id_producto INTEGER NOT NULL,
-    id_usuario INTEGER NOT NULL,
-    tipo TEXT NOT NULL,
-    cantidad INTEGER NOT NULL,
-    motivo TEXT,
-    fecha TEXT NOT NULL,
-    FOREIGN KEY (id_producto) REFERENCES productos(id_producto),
-    FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario)
-);
-"""
+def dato_de_fila(tabla, fila):
+    return tabla.item(fila, 0).data(QtCore.Qt.ItemDataRole.UserRole)
 
 
-class DatabaseManager:
-    def __init__(self, db_path=DB_PATH):
-        self.db_path = db_path
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        self.migrar_si_es_version_anterior()
-        self.init_db()
+def precio_aplicado(producto, cantidad):
+    if producto.get("precio_mayoreo") is not None and cantidad >= producto["cantidad_minima"]:
+        return producto["precio_mayoreo"], "Mayoreo"
+    return producto["precio"], "Menudeo"
 
-    def conexion(self):
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
-        return conn
 
-    def migrar_si_es_version_anterior(self):
-        if not os.path.exists(self.db_path):
+def texto_mayoreo(producto):
+    if producto.get("precio_mayoreo") is None:
+        return "No aplica"
+    return f"{dinero(producto['precio_mayoreo'])} desde {producto['cantidad_minima']} pzas"
+
+
+class LoginController(QtWidgets.QWidget):
+    def __init__(self, db):
+        super().__init__()
+        uic.loadUi(os.path.join(UI_DIR, "login.ui"), self)
+        self.db = db
+        self.ventana_activa = None
+        self.cmbRol.currentTextChanged.connect(self.cargar_usuarios)
+        self.cmbUsuario.currentIndexChanged.connect(self.mostrar_horario)
+        self.btnLogin.clicked.connect(self.iniciar_sesion)
+        self.txtContrasena.returnPressed.connect(self.iniciar_sesion)
+        self.cargar_usuarios(self.cmbRol.currentText())
+
+    def rol_interno(self):
+        return "DUENO" if self.cmbRol.currentText() == ROL_DUENO else "VENDEDOR"
+
+    def cargar_usuarios(self, _texto=None):
+        self.cmbUsuario.clear()
+        for u in self.db.get_usuarios_por_rol(self.rol_interno()):
+            self.cmbUsuario.addItem(f"{u['usuario']} ({u['nombre_completo']})", u)
+        self.mostrar_horario()
+
+    def mostrar_horario(self, _indice=None):
+        datos = self.cmbUsuario.currentData()
+        if datos:
+            self.lblHorarioInfo.setText(f"Horario asignado: {datos['horario_labor']}")
+        else:
+            self.lblHorarioInfo.setText("Horario asignado: -")
+
+    def iniciar_sesion(self):
+        usuario = self.cmbUsuario.currentText().split(" (")[0].strip()
+        user = self.db.autenticar(self.rol_interno(), usuario, self.txtContrasena.text())
+        if not user:
+            QMessageBox.warning(self, "Acceso denegado", "Usuario o contraseña incorrectos para este panel.")
             return
-        conn = sqlite3.connect(self.db_path)
-        columnas = [r[1] for r in conn.execute("PRAGMA table_info(productos)").fetchall()]
-        conn.close()
-        if "precio_mayoreo" in columnas:
-            respaldo = self.db_path + ".anterior"
-            if os.path.exists(respaldo):
-                os.remove(respaldo)
-            os.replace(self.db_path, respaldo)
-
-    def init_db(self):
-        conn = self.conexion()
-        cur = conn.cursor()
-        cur.executescript(ESQUEMA)
-        if cur.execute("SELECT COUNT(*) FROM categorias").fetchone()[0] == 0:
-            self.cargar_datos_iniciales(cur)
-        conn.commit()
-        conn.close()
-
-    def cargar_datos_iniciales(self, cur):
-        cur.executemany("INSERT INTO categorias (nombre, descripcion) VALUES (?, ?)", [
-            ("Maquillaje", "Bases, labiales, sombras, rímel y rubores"),
-            ("Cuidado de la piel", "Cremas, limpiadores, bloqueadores solares y serums"),
-            ("Cabello", "Shampoo, tratamientos y tintes"),
-            ("Accesorios", "Brochas, esponjas y organizadores"),
-        ])
-        cur.executemany("INSERT INTO proveedores (nombre, telefono, correo, direccion) VALUES (?, ?, ?, ?)", [
-            ("Distribuidora Bella", "7711234567", "ventas@bella.com", "Pachuca, Hgo."),
-            ("Cosméticos del Centro", "7717654321", "contacto@cdc.com", "Pachuca, Hgo."),
-        ])
-        cur.executemany(
-            "INSERT INTO usuarios (nombre_completo, usuario, contrasena, rol, horario_labor, fecha_registro) VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                ("Dueño Administrador", "admin", hash_pass("admin123"), "DUENO", "Lunes a Sábado 08:00 - 20:00", ahora()),
-                ("Sofía Martínez", "sofia", hash_pass("1234"), "VENDEDOR", "Lunes a Viernes 09:00 - 17:00", ahora()),
-                ("Valeria Gómez", "valeria", hash_pass("1234"), "VENDEDOR", "Martes a Sábado 12:00 - 20:00", ahora()),
-            ],
-        )
-        cur.executemany(
-            "INSERT INTO productos (codigo_sku, nombre, marca, tono_presentacion, descripcion, precio_compra, precio, existencias, stock_minimo, fecha_caducidad, id_categoria, id_proveedor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                ("MAQ-001", "Labial mate rojo", "BellaPro", "Rojo Carmín", "Labial de larga duración", 65.0, 120.0, 40, 8, "2027-08-15", 1, 1),
-                ("SKI-001", "Crema hidratante", "DermaGlow", "50 ml", "Crema facial con ácido hialurónico", 105.0, 185.5, 25, 5, "2027-03-10", 2, 2),
-                ("CAB-001", "Shampoo reparador", "SilkHair", "400 ml", "Shampoo con keratina", 52.0, 95.0, 60, 10, "2028-01-20", 3, 1),
-                ("SKI-002", "Bloqueador solar FPS 50+", "SunCare", "50 ml Toque Seco", "Protector facial sin brillo", 130.0, 240.0, 4, 6, "2026-12-30", 2, 2),
-            ],
-        )
-        cur.executemany(
-            "INSERT INTO productos_mayoreo (id_producto, precio_mayoreo, cantidad_minima, fecha_alta) VALUES (?, ?, ?, ?)",
-            [(1, 95.0, 6, ahora()), (2, 155.0, 6, ahora()), (3, 78.0, 12, ahora())],
-        )
-        cur.executemany("INSERT INTO clientes (nombre, telefono, correo, direccion) VALUES (?, ?, ?, ?)", [
-            ("Mostrador / Venta General", "0000000000", "mostrador@tienda.com", "Local Físico"),
-            ("Ana López", "7711112233", "ana@mail.com", "Col. Centro, Pachuca"),
-            ("María Pérez", "7714445566", "maria@mail.com", "Zona Plateada, Pachuca"),
-        ])
-
-    def consultar(self, sql, params=()):
-        conn = self.conexion()
-        filas = conn.execute(sql, params).fetchall()
-        conn.close()
-        return [dict(f) for f in filas]
-
-    def get_usuarios_por_rol(self, rol):
-        return self.consultar("SELECT * FROM usuarios WHERE rol = ? AND activo = 1 ORDER BY nombre_completo", (rol,))
-
-    def autenticar(self, rol, usuario_input, contrasena):
-        texto = usuario_input.strip().lower()
-        filas = self.consultar(
-            "SELECT * FROM usuarios WHERE rol = ? AND activo = 1 AND (LOWER(usuario) = ? OR LOWER(nombre_completo) = ?) AND contrasena = ?",
-            (rol, texto, texto, hash_pass(contrasena)),
-        )
-        return filas[0] if filas else None
-
-    def get_todos_vendedores(self):
-        return self.consultar("SELECT * FROM usuarios WHERE rol = 'VENDEDOR' AND activo = 1 ORDER BY id_usuario")
-
-    def crear_vendedor(self, nombre_completo, usuario, contrasena, horario_labor):
-        conn = self.conexion()
-        try:
-            conn.execute(
-                "INSERT INTO usuarios (nombre_completo, usuario, contrasena, rol, horario_labor, fecha_registro) VALUES (?, ?, ?, 'VENDEDOR', ?, ?)",
-                (nombre_completo.strip(), usuario.strip(), hash_pass(contrasena.strip()), horario_labor.strip(), ahora()),
-            )
-            conn.commit()
-            return True, "Vendedor registrado con su horario."
-        except sqlite3.IntegrityError:
-            return False, "Ese nombre de usuario ya existe."
-        finally:
-            conn.close()
-
-    def actualizar_vendedor(self, id_usuario, horario_labor, nueva_contrasena=None):
-        conn = self.conexion()
-        if nueva_contrasena and nueva_contrasena.strip():
-            conn.execute("UPDATE usuarios SET horario_labor = ?, contrasena = ? WHERE id_usuario = ?",
-                         (horario_labor.strip(), hash_pass(nueva_contrasena.strip()), id_usuario))
+        self.txtContrasena.clear()
+        if user["rol"] == "VENDEDOR":
+            self.ventana_activa = VendedorController(self.db, user, self)
         else:
-            conn.execute("UPDATE usuarios SET horario_labor = ? WHERE id_usuario = ?", (horario_labor.strip(), id_usuario))
-        conn.commit()
-        conn.close()
+            self.ventana_activa = DuenoController(self.db, user, self)
+        self.ventana_activa.show()
+        self.hide()
 
-    def eliminar_vendedor(self, id_usuario):
-        conn = self.conexion()
-        conn.execute("UPDATE usuarios SET activo = 0 WHERE id_usuario = ?", (id_usuario,))
-        conn.commit()
-        conn.close()
 
-    def get_categorias(self):
-        return self.consultar("SELECT * FROM categorias ORDER BY id_categoria")
+class CobroDialog(QtWidgets.QDialog):
+    def __init__(self, total, parent=None):
+        super().__init__(parent)
+        uic.loadUi(os.path.join(UI_DIR, "cobro.ui"), self)
+        self.total = round(total, 2)
+        self.forma_pago = "Efectivo"
+        self.recibido = None
+        self.cambio = None
+        self.lblTotalCobro.setText(dinero(self.total))
+        self.cmbMetodo.currentTextChanged.connect(self.actualizar)
+        self.spnRecibido.valueChanged.connect(self.actualizar)
+        for boton, monto in ((self.btn50, 50), (self.btn100, 100), (self.btn200, 200), (self.btn500, 500)):
+            boton.clicked.connect(lambda _=False, m=monto: self.spnRecibido.setValue(m))
+        self.btnExacto.clicked.connect(lambda: self.spnRecibido.setValue(self.total))
+        self.btnConfirmar.clicked.connect(self.confirmar)
+        self.btnCancelarCobro.clicked.connect(self.reject)
+        self.actualizar()
+        self.spnRecibido.setFocus()
+        self.spnRecibido.selectAll()
 
-    def get_proveedores(self):
-        return self.consultar("SELECT * FROM proveedores ORDER BY id_proveedor")
-
-    def get_productos(self, filtro="", id_categoria=None):
-        sql = (
-            "SELECT p.*, c.nombre AS categoria_nombre, pr.nombre AS proveedor_nombre, "
-            "m.precio_mayoreo AS precio_mayoreo, m.cantidad_minima AS cantidad_minima "
-            "FROM productos p "
-            "JOIN categorias c ON p.id_categoria = c.id_categoria "
-            "JOIN proveedores pr ON p.id_proveedor = pr.id_proveedor "
-            "LEFT JOIN productos_mayoreo m ON m.id_producto = p.id_producto AND m.activo = 1 "
-            "WHERE p.activo = 1"
-        )
-        params = []
-        if filtro:
-            sql += " AND (p.nombre LIKE ? OR p.codigo_sku LIKE ? OR p.marca LIKE ? OR p.tono_presentacion LIKE ?)"
-            params += [f"%{filtro}%"] * 4
-        if id_categoria:
-            sql += " AND p.id_categoria = ?"
-            params.append(id_categoria)
-        sql += " ORDER BY p.id_producto"
-        return self.consultar(sql, params)
-
-    def agregar_producto(self, d, id_usuario):
-        conn = self.conexion()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                "INSERT INTO productos (codigo_sku, nombre, marca, tono_presentacion, precio_compra, precio, existencias, stock_minimo, fecha_caducidad, id_categoria, id_proveedor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (d["codigo_sku"], d["nombre"], d["marca"], d["tono_presentacion"], d["precio_compra"], d["precio"],
-                 d["existencias"], d["stock_minimo"], d["fecha_caducidad"] or None, d["id_categoria"], d["id_proveedor"]),
-            )
-            if d["existencias"] > 0:
-                cur.execute(
-                    "INSERT INTO movimientos_inventario (id_producto, id_usuario, tipo, cantidad, motivo, fecha) VALUES (?, ?, 'ENTRADA', ?, 'Alta inicial', ?)",
-                    (cur.lastrowid, id_usuario, d["existencias"], ahora()),
-                )
-            conn.commit()
-            return True, "Producto agregado al catálogo."
-        except sqlite3.IntegrityError:
-            return False, "Ya existe un producto con ese SKU."
-        finally:
-            conn.close()
-
-    def actualizar_producto(self, id_producto, d, id_usuario):
-        conn = self.conexion()
-        try:
-            cur = conn.cursor()
-            anterior = cur.execute("SELECT existencias FROM productos WHERE id_producto = ?", (id_producto,)).fetchone()
-            diferencia = d["existencias"] - (anterior["existencias"] if anterior else 0)
-            cur.execute(
-                "UPDATE productos SET codigo_sku=?, nombre=?, marca=?, tono_presentacion=?, precio_compra=?, precio=?, existencias=?, stock_minimo=?, fecha_caducidad=?, id_categoria=?, id_proveedor=? WHERE id_producto=?",
-                (d["codigo_sku"], d["nombre"], d["marca"], d["tono_presentacion"], d["precio_compra"], d["precio"],
-                 d["existencias"], d["stock_minimo"], d["fecha_caducidad"] or None, d["id_categoria"], d["id_proveedor"], id_producto),
-            )
-            if diferencia != 0:
-                cur.execute(
-                    "INSERT INTO movimientos_inventario (id_producto, id_usuario, tipo, cantidad, motivo, fecha) VALUES (?, ?, ?, ?, 'Ajuste del dueño', ?)",
-                    (id_producto, id_usuario, "ENTRADA" if diferencia > 0 else "AJUSTE", abs(diferencia), ahora()),
-                )
-            conn.commit()
-            return True, "Producto actualizado."
-        except sqlite3.IntegrityError:
-            return False, "Ya existe otro producto con ese SKU."
-        finally:
-            conn.close()
-
-    def eliminar_producto(self, id_producto):
-        conn = self.conexion()
-        conn.execute("UPDATE productos SET activo = 0 WHERE id_producto = ?", (id_producto,))
-        conn.execute("UPDATE productos_mayoreo SET activo = 0 WHERE id_producto = ?", (id_producto,))
-        conn.commit()
-        conn.close()
-
-    def get_mayoreo(self):
-        return self.consultar(
-            "SELECT m.*, p.codigo_sku, p.nombre, p.marca, p.tono_presentacion, p.precio, p.precio_compra, p.existencias "
-            "FROM productos_mayoreo m JOIN productos p ON m.id_producto = p.id_producto "
-            "WHERE m.activo = 1 AND p.activo = 1 ORDER BY m.id_mayoreo"
-        )
-
-    def guardar_mayoreo(self, id_producto, precio_mayoreo, cantidad_minima):
-        conn = self.conexion()
-        existe = conn.execute("SELECT id_mayoreo FROM productos_mayoreo WHERE id_producto = ?", (id_producto,)).fetchone()
-        if existe:
-            conn.execute("UPDATE productos_mayoreo SET precio_mayoreo = ?, cantidad_minima = ?, activo = 1 WHERE id_producto = ?",
-                         (precio_mayoreo, cantidad_minima, id_producto))
+    def actualizar(self, _valor=None):
+        es_efectivo = self.cmbMetodo.currentText() == "Efectivo"
+        self.frameEfectivo.setVisible(es_efectivo)
+        diferencia = round(self.spnRecibido.value() - self.total, 2)
+        if diferencia >= 0:
+            self.lblCambio.setText(f"Cambio: {dinero(diferencia)}")
         else:
-            conn.execute("INSERT INTO productos_mayoreo (id_producto, precio_mayoreo, cantidad_minima, fecha_alta) VALUES (?, ?, ?, ?)",
-                         (id_producto, precio_mayoreo, cantidad_minima, ahora()))
-        conn.commit()
-        conn.close()
+            self.lblCambio.setText(f"Faltan: {dinero(-diferencia)}")
+        self.btnConfirmar.setEnabled(not es_efectivo or diferencia >= 0)
 
-    def quitar_mayoreo(self, id_producto):
-        conn = self.conexion()
-        conn.execute("UPDATE productos_mayoreo SET activo = 0 WHERE id_producto = ?", (id_producto,))
-        conn.commit()
-        conn.close()
+    def confirmar(self):
+        self.forma_pago = self.cmbMetodo.currentText()
+        if self.forma_pago == "Efectivo":
+            self.recibido = self.spnRecibido.value()
+            self.cambio = round(self.recibido - self.total, 2)
+        self.accept()
 
-    def get_clientes(self):
-        return self.consultar("SELECT * FROM clientes ORDER BY id_cliente")
 
-    def agregar_cliente(self, nombre, telefono, correo, direccion):
-        conn = self.conexion()
-        try:
-            cur = conn.cursor()
-            cur.execute("INSERT INTO clientes (nombre, telefono, correo, direccion) VALUES (?, ?, ?, ?)",
-                        (nombre.strip(), telefono.strip(), correo.strip() or None, direccion.strip()))
-            conn.commit()
-            return True, cur.lastrowid
-        except sqlite3.IntegrityError:
-            return False, "Ya existe un cliente con ese correo."
-        finally:
-            conn.close()
+class CajaWidget(QtWidgets.QWidget):
+    def __init__(self, db, user, al_vender=None):
+        super().__init__()
+        uic.loadUi(os.path.join(UI_DIR, "caja.ui"), self)
+        self.db = db
+        self.user = user
+        self.al_vender = al_vender
+        self.carrito = []
+        self.productos = []
+        self.categoria = 0
+        preparar_tabla(self.tblCatalogoPOS, 36)
+        preparar_tabla(self.tblCarrito, 36)
+        self.rootLayout.setStretch(0, 3)
+        self.rootLayout.setStretch(1, 2)
+        self.crear_categorias()
+        self.cargar_clientes()
+        self.txtBuscarProd.textChanged.connect(self.cargar_catalogo)
+        self.txtBuscarProd.returnPressed.connect(self.buscar_y_agregar)
+        self.tblCatalogoPOS.cellClicked.connect(self.clic_producto)
+        self.btnMas.clicked.connect(lambda: self.cambiar_cantidad(1))
+        self.btnMenos.clicked.connect(lambda: self.cambiar_cantidad(-1))
+        self.btnQuitarCarrito.clicked.connect(self.quitar_linea)
+        self.chkEnvioForaneo.stateChanged.connect(lambda _valor: self.refrescar_carrito())
+        self.btnNuevoClienteRapido.clicked.connect(self.nuevo_cliente)
+        self.btnCancelarVenta.clicked.connect(self.cancelar_venta)
+        self.btnCorte.clicked.connect(self.corte)
+        self.btnCobrar.clicked.connect(self.cobrar)
+        QtGui.QShortcut(QtGui.QKeySequence("F2"), self, activated=self.txtBuscarProd.setFocus)
+        QtGui.QShortcut(QtGui.QKeySequence("F4"), self, activated=self.cobrar)
+        QtGui.QShortcut(QtGui.QKeySequence("Del"), self.tblCarrito, activated=self.quitar_linea)
+        self.cargar_catalogo()
+        self.refrescar_carrito()
+        self.txtBuscarProd.setFocus()
 
-    def registrar_venta(self, id_cliente, id_usuario, items, forma_pago, costo_envio=0.0):
-        conn = self.conexion()
-        cur = conn.cursor()
-        try:
-            for it in items:
-                fila = cur.execute("SELECT nombre, existencias FROM productos WHERE id_producto = ?", (it["id_producto"],)).fetchone()
-                if not fila or fila["existencias"] < it["cantidad"]:
-                    return False, f"Stock insuficiente para {fila['nombre'] if fila else 'el producto'}."
-            fecha = ahora()
-            total = sum(it["cantidad"] * it["precio_unitario"] for it in items) + costo_envio
-            cur.execute(
-                "INSERT INTO pedidos (folio, id_cliente, id_usuario, fecha, estado, forma_pago, costo_envio, total) VALUES ('TEMP', ?, ?, ?, 'Pagado', ?, ?, ?)",
-                (id_cliente, id_usuario, fecha, forma_pago, costo_envio, total),
-            )
-            id_pedido = cur.lastrowid
-            folio = f"TCK-{datetime.now().strftime('%Y%m%d')}-{id_pedido:04d}"
-            cur.execute("UPDATE pedidos SET folio = ? WHERE id_pedido = ?", (folio, id_pedido))
-            for it in items:
-                cur.execute(
-                    "INSERT INTO detalle_pedidos (id_pedido, id_producto, tipo_venta, cantidad, precio_unitario, subtotal) VALUES (?, ?, ?, ?, ?, ?)",
-                    (id_pedido, it["id_producto"], it["tipo_precio"], it["cantidad"], it["precio_unitario"], it["cantidad"] * it["precio_unitario"]),
-                )
-                cur.execute("UPDATE productos SET existencias = existencias - ? WHERE id_producto = ?", (it["cantidad"], it["id_producto"]))
-                cur.execute(
-                    "INSERT INTO movimientos_inventario (id_producto, id_usuario, tipo, cantidad, motivo, fecha) VALUES (?, ?, 'SALIDA_VENTA', ?, ?, ?)",
-                    (it["id_producto"], id_usuario, it["cantidad"], f"Venta {folio}", fecha),
-                )
-            conn.commit()
-            return True, {"id_pedido": id_pedido, "folio": folio, "fecha": fecha, "total": total}
-        except Exception as error:
-            conn.rollback()
-            return False, str(error)
-        finally:
-            conn.close()
+    def crear_categorias(self):
+        self.grupo_categorias = QtWidgets.QButtonGroup(self)
+        self.grupo_categorias.setExclusive(True)
+        opciones = [("Todos", 0)] + [(c["nombre"], c["id_categoria"]) for c in self.db.get_categorias()]
+        for texto, id_categoria in opciones:
+            boton = QtWidgets.QPushButton(texto)
+            boton.setCheckable(True)
+            boton.setChecked(id_categoria == 0)
+            boton.setProperty("estilo", "chip")
+            boton.clicked.connect(lambda _=False, i=id_categoria: self.elegir_categoria(i))
+            self.grupo_categorias.addButton(boton)
+            self.catLayout.addWidget(boton)
+        self.catLayout.addStretch()
 
-    def get_pedidos(self, id_usuario=None, dias=None):
-        sql = (
-            "SELECT p.*, c.nombre AS cliente_nombre, u.nombre_completo AS vendedor_nombre "
-            "FROM pedidos p JOIN clientes c ON p.id_cliente = c.id_cliente "
-            "JOIN usuarios u ON p.id_usuario = u.id_usuario WHERE 1=1"
-        )
-        params = []
-        if id_usuario:
-            sql += " AND p.id_usuario = ?"
-            params.append(id_usuario)
-        extra, p_extra = filtro_fecha(dias, "p.fecha")
-        sql += extra + " ORDER BY p.id_pedido DESC"
-        return self.consultar(sql, params + p_extra)
+    def elegir_categoria(self, id_categoria):
+        self.categoria = id_categoria
+        self.cargar_catalogo()
+        self.txtBuscarProd.setFocus()
 
-    def cambiar_estado_pedido(self, id_pedido, nuevo_estado, id_usuario):
-        conn = self.conexion()
-        cur = conn.cursor()
-        pedido = cur.execute("SELECT * FROM pedidos WHERE id_pedido = ?", (id_pedido,)).fetchone()
-        if not pedido:
-            conn.close()
-            return False, "Pedido no encontrado."
-        if pedido["estado"] == "Cancelado":
-            conn.close()
-            return False, "Un ticket cancelado ya regresó su stock y no se puede modificar."
-        if nuevo_estado == "Cancelado":
-            for d in cur.execute("SELECT * FROM detalle_pedidos WHERE id_pedido = ?", (id_pedido,)).fetchall():
-                cur.execute("UPDATE productos SET existencias = existencias + ? WHERE id_producto = ?", (d["cantidad"], d["id_producto"]))
-                cur.execute(
-                    "INSERT INTO movimientos_inventario (id_producto, id_usuario, tipo, cantidad, motivo, fecha) VALUES (?, ?, 'DEVOLUCION', ?, ?, ?)",
-                    (d["id_producto"], id_usuario, d["cantidad"], f"Cancelación {pedido['folio']}", ahora()),
-                )
-        cur.execute("UPDATE pedidos SET estado = ? WHERE id_pedido = ?", (nuevo_estado, id_pedido))
-        conn.commit()
-        conn.close()
-        return True, f"Estado actualizado a {nuevo_estado}."
+    def cargar_clientes(self):
+        self.cmbClienteVenta.clear()
+        for c in self.db.get_clientes():
+            self.cmbClienteVenta.addItem(f"{c['nombre']} ({c['telefono'] or 'S/N'})", c["id_cliente"])
 
-    def get_movimientos(self, dias=None):
-        sql = (
-            "SELECT m.*, p.codigo_sku, p.nombre AS producto_nombre, u.nombre_completo AS usuario_nombre "
-            "FROM movimientos_inventario m JOIN productos p ON m.id_producto = p.id_producto "
-            "JOIN usuarios u ON m.id_usuario = u.id_usuario WHERE 1=1"
-        )
-        extra, params = filtro_fecha(dias, "m.fecha")
-        return self.consultar(sql + extra + " ORDER BY m.id_movimiento DESC", params)
+    def nuevo_cliente(self):
+        nombre, ok = QInputDialog.getText(self, "Nuevo cliente", "Nombre completo:")
+        if not ok or not nombre.strip():
+            return
+        telefono, _ = QInputDialog.getText(self, "Nuevo cliente", "Teléfono o WhatsApp:")
+        correo, _ = QInputDialog.getText(self, "Nuevo cliente", "Correo (opcional):")
+        direccion, _ = QInputDialog.getText(self, "Nuevo cliente", "Dirección de entrega:")
+        exito, resultado = self.db.agregar_cliente(nombre, telefono, correo, direccion)
+        if not exito:
+            QMessageBox.warning(self, "No se pudo registrar", str(resultado))
+            return
+        self.cargar_clientes()
+        self.cmbClienteVenta.setCurrentIndex(self.cmbClienteVenta.findData(resultado))
 
-    def get_ventas_por_tipo(self, dias=None):
-        sql = (
-            "SELECT d.tipo_venta AS tipo_venta, COUNT(DISTINCT d.id_pedido) AS tickets, "
-            "SUM(d.cantidad) AS piezas, SUM(d.subtotal) AS importe "
-            "FROM detalle_pedidos d JOIN pedidos p ON d.id_pedido = p.id_pedido "
-            "WHERE p.estado != 'Cancelado'"
-        )
-        extra, params = filtro_fecha(dias, "p.fecha")
-        return self.consultar(sql + extra + " GROUP BY d.tipo_venta", params)
+    def leer_busqueda(self):
+        texto = self.txtBuscarProd.text()
+        coincidencia = PATRON_CANTIDAD.match(texto)
+        if coincidencia:
+            return int(coincidencia.group(1)), coincidencia.group(2).strip()
+        return None, texto.strip()
 
-    def get_corte(self, id_usuario, dias=0):
-        extra, params = filtro_fecha(dias, "fecha")
-        return self.consultar(
-            "SELECT forma_pago, COUNT(*) AS tickets, SUM(total) AS total FROM pedidos "
-            "WHERE id_usuario = ? AND estado != 'Cancelado'" + extra + " GROUP BY forma_pago",
-            [id_usuario] + params,
-        )
+    def recargar(self):
+        self.cargar_catalogo()
+
+    def cargar_catalogo(self, _texto=None):
+        _, texto = self.leer_busqueda()
+        self.productos = self.db.get_productos(texto, self.categoria or None)
+        filas = [[p["codigo_sku"], p["nombre"], p["tono_presentacion"], dinero(p["precio"]), texto_mayoreo(p),
+                  "AGOTADO" if p["existencias"] <= 0 else p["existencias"]] for p in self.productos]
+        llenar_tabla(self.tblCatalogoPOS, ["SKU", "Producto", "Tono / Presentación", "Precio", "Mayoreo", "Stock"], filas,
+                     self.productos, [p["existencias"] <= p["stock_minimo"] for p in self.productos])
+
+    def buscar_y_agregar(self):
+        cantidad, texto = self.leer_busqueda()
+        if not texto:
+            return
+        exactos = [p for p in self.productos if p["codigo_sku"].lower() == texto.lower()]
+        candidatos = exactos or self.productos
+        if len(candidatos) == 1:
+            self.agregar(candidatos[0], cantidad or self.spnCantidadVenta.value())
+        elif not candidatos:
+            self.lblAyuda.setText("No encontré ese producto. Revisa el nombre o el código.")
+        else:
+            self.lblAyuda.setText(f"{len(candidatos)} productos coinciden. Toca el que quieres agregar.")
+
+    def clic_producto(self, fila, _columna):
+        self.agregar(dato_de_fila(self.tblCatalogoPOS, fila), self.spnCantidadVenta.value())
+
+    def agregar(self, producto, cantidad):
+        existente = next((i for i in self.carrito if i["id_producto"] == producto["id_producto"]), None)
+        total = cantidad + (existente["cantidad"] if existente else 0)
+        if producto["existencias"] <= 0:
+            QMessageBox.warning(self, "Producto agotado", f"{producto['nombre']} no tiene existencias.")
+            return False
+        if total > producto["existencias"]:
+            QMessageBox.warning(self, "Stock insuficiente", f"Solo quedan {producto['existencias']} piezas de {producto['nombre']}.")
+            return False
+        precio, tipo = precio_aplicado(producto, total)
+        if existente:
+            existente.update(cantidad=total, precio_unitario=precio, tipo_precio=tipo, producto=producto)
+            indice = self.carrito.index(existente)
+        else:
+            self.carrito.append({
+                "id_producto": producto["id_producto"], "codigo_sku": producto["codigo_sku"], "nombre": producto["nombre"],
+                "tono_presentacion": producto["tono_presentacion"], "cantidad": cantidad, "precio_unitario": precio,
+                "tipo_precio": tipo, "producto": producto,
+            })
+            indice = len(self.carrito) - 1
+        self.refrescar_carrito(indice)
+        aviso = " (precio de mayoreo)" if tipo == "Mayoreo" else ""
+        self.lblAyuda.setText(f"Agregado: {cantidad} x {producto['nombre']}{aviso}")
+        self.spnCantidadVenta.setValue(1)
+        self.txtBuscarProd.clear()
+        self.txtBuscarProd.setFocus()
+        return True
+
+    def cambiar_cantidad(self, delta):
+        if not self.carrito:
+            return
+        fila = self.tblCarrito.currentRow()
+        if fila < 0:
+            fila = len(self.carrito) - 1
+        item = self.carrito[fila]
+        nueva = item["cantidad"] + delta
+        if nueva <= 0:
+            self.carrito.pop(fila)
+            self.refrescar_carrito(min(fila, len(self.carrito) - 1))
+            return
+        if nueva > item["producto"]["existencias"]:
+            QMessageBox.warning(self, "Stock insuficiente", f"Solo quedan {item['producto']['existencias']} piezas.")
+            return
+        precio, tipo = precio_aplicado(item["producto"], nueva)
+        item.update(cantidad=nueva, precio_unitario=precio, tipo_precio=tipo)
+        self.refrescar_carrito(fila)
+
+    def quitar_linea(self):
+        fila = self.tblCarrito.currentRow()
+        if fila < 0 and self.carrito:
+            fila = len(self.carrito) - 1
+        if fila >= 0:
+            self.carrito.pop(fila)
+            self.refrescar_carrito(min(fila, len(self.carrito) - 1))
+
+    def cancelar_venta(self):
+        if self.carrito and QMessageBox.question(self, "Cancelar venta", "¿Vaciar el ticket actual?") == QMessageBox.StandardButton.Yes:
+            self.carrito.clear()
+            self.chkEnvioForaneo.setChecked(False)
+            self.refrescar_carrito()
+            self.txtBuscarProd.setFocus()
+
+    def calcular_totales(self):
+        subtotal = sum(i["cantidad"] * i["precio_unitario"] for i in self.carrito)
+        envio = 99.0 if (self.chkEnvioForaneo.isChecked() and 0 < subtotal < 900) else 0.0
+        return subtotal, envio
+
+    def refrescar_carrito(self, seleccionar=None):
+        filas = [[i["cantidad"], f"{i['nombre']} ({i['tono_presentacion']})", dinero(i["precio_unitario"]), i["tipo_precio"],
+                  dinero(i["cantidad"] * i["precio_unitario"])] for i in self.carrito]
+        llenar_tabla(self.tblCarrito, ["Cant.", "Producto", "Precio", "Tarifa", "Importe"], filas)
+        if seleccionar is not None and 0 <= seleccionar < len(self.carrito):
+            self.tblCarrito.selectRow(seleccionar)
+        subtotal, envio = self.calcular_totales()
+        self.lblDesglose.setText(f"Subtotal {dinero(subtotal)}  |  Envío {dinero(envio)}")
+        self.lblTotalGrande.setText(dinero(subtotal + envio))
+        self.btnCobrar.setEnabled(bool(self.carrito))
+
+    def cobrar(self):
+        if not self.carrito:
+            return
+        subtotal, envio = self.calcular_totales()
+        dialogo = CobroDialog(subtotal + envio, self)
+        if dialogo.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        cliente = self.cmbClienteVenta.currentText()
+        exito, resultado = self.db.registrar_venta(self.cmbClienteVenta.currentData(), self.user["id_usuario"],
+                                                   self.carrito, dialogo.forma_pago, envio)
+        if not exito:
+            QMessageBox.critical(self, "No se pudo cobrar", str(resultado))
+            return
+        ruta, texto = generar_ticket_archivo(resultado, cliente, self.user["nombre_completo"], dialogo.forma_pago, self.carrito,
+                                             envio, resultado["total"], TICKETS_DIR, dialogo.recibido, dialogo.cambio)
+        self.carrito.clear()
+        self.chkEnvioForaneo.setChecked(False)
+        self.refrescar_carrito()
+        self.recargar()
+        if self.al_vender:
+            self.al_vender()
+        mensaje = f"Venta {resultado['folio']} registrada.\nTotal: {dinero(resultado['total'])}"
+        if dialogo.cambio is not None:
+            mensaje += f"\n\nCambio a entregar: {dinero(dialogo.cambio)}"
+        caja = QMessageBox(self)
+        caja.setIcon(QMessageBox.Icon.Information)
+        caja.setWindowTitle("Venta registrada")
+        caja.setText(mensaje)
+        caja.setInformativeText(f"Ticket guardado en:\n{ruta}")
+        caja.setDetailedText(texto)
+        caja.exec()
+        self.txtBuscarProd.setFocus()
+
+    def corte(self):
+        filas = {f["forma_pago"]: f for f in self.db.get_corte(self.user["id_usuario"])}
+        lineas = []
+        for metodo in ("Efectivo", "Tarjeta", "Transferencia"):
+            f = filas.get(metodo)
+            lineas.append(f"{metodo}: {dinero(f['total']) if f else '$0.00'}  ({f['tickets'] if f else 0} tickets)")
+        total = sum(f["total"] for f in filas.values())
+        tickets = sum(f["tickets"] for f in filas.values())
+        QMessageBox.information(self, "Corte del turno", f"Ventas de hoy de {self.user['nombre_completo']}\n\n" + "\n".join(lineas) +
+                                f"\n\nTotal: {dinero(total)}  ({tickets} tickets)")
+
+
+class VendedorController(QtWidgets.QMainWindow):
+    def __init__(self, db, user, login):
+        super().__init__()
+        uic.loadUi(os.path.join(UI_DIR, "vendedor.ui"), self)
+        self.db = db
+        self.user = user
+        self.login = login
+        for tabla in (self.tblInventarioVendedor, self.tblMisVentas):
+            preparar_tabla(tabla)
+        self.caja = CajaWidget(db, user, self.cargar_datos)
+        self.cajaLayout.addWidget(self.caja)
+        self.lblVendedorInfo.setText(f"Vendedor: {user['nombre_completo']}")
+        self.lblHorarioVendedor.setText(f"Turno: {user['horario_labor']}")
+        self.btnCerrarSesion.clicked.connect(self.cerrar_sesion)
+        self.tabWidgetVendedor.currentChanged.connect(self.cambio_de_pestana)
+        self.cargar_datos()
+
+    def cambio_de_pestana(self, indice):
+        if self.tabWidgetVendedor.widget(indice) is self.tabCaja:
+            self.caja.recargar()
+            self.caja.txtBuscarProd.setFocus()
+        else:
+            self.cargar_datos()
+
+    def cerrar_sesion(self):
+        if self.caja.carrito and QMessageBox.question(self, "Ticket sin cobrar", "Hay un ticket sin cobrar. ¿Cerrar sesión y descartarlo?") != QMessageBox.StandardButton.Yes:
+            return
+        self.close()
+        self.login.show()
+
+    def cargar_datos(self):
+        productos = self.db.get_productos()
+        filas = [[p["codigo_sku"], p["nombre"], p["marca"], p["tono_presentacion"], dinero(p["precio"]), texto_mayoreo(p),
+                  p["existencias"], p["stock_minimo"], p["fecha_caducidad"] or "N/A"] for p in productos]
+        llenar_tabla(self.tblInventarioVendedor, ["SKU", "Producto", "Marca", "Tono", "Precio", "Mayoreo", "Stock", "Mínimo", "Caducidad"],
+                     filas, None, [p["existencias"] <= p["stock_minimo"] for p in productos])
+        ventas = self.db.get_pedidos(id_usuario=self.user["id_usuario"])
+        filas = [[v["folio"], v["fecha"], v["cliente_nombre"], v["forma_pago"], v["estado"], dinero(v["total"])] for v in ventas]
+        llenar_tabla(self.tblMisVentas, ["Folio", "Fecha", "Cliente", "Pago", "Estado", "Total"], filas)
+
+
+class DuenoController(QtWidgets.QMainWindow):
+    def __init__(self, db, user, login):
+        super().__init__()
+        uic.loadUi(os.path.join(UI_DIR, "dueno.ui"), self)
+        self.db = db
+        self.user = user
+        self.login = login
+        self.producto_id = None
+        self.vendedor_id = None
+        for tabla in (self.tblProductosAdmin, self.tblMayoreo, self.tblVendedores, self.tblTicketsAdmin):
+            preparar_tabla(tabla)
+        self.caja = CajaWidget(db, user, self.refrescar_todo)
+        self.cajaLayout.addWidget(self.caja)
+        self.tabAdmin.currentChanged.connect(self.cambio_de_pestana)
+        self.timeEntrada.setTime(QtCore.QTime(9, 0))
+        self.timeSalida.setTime(QtCore.QTime(18, 0))
+        self.btnCerrarAdmin.clicked.connect(self.cerrar_sesion)
+        self.btnGuardarProd.clicked.connect(self.guardar_producto)
+        self.btnEliminarProd.clicked.connect(self.eliminar_producto)
+        self.btnNuevoProd.clicked.connect(self.nuevo_producto)
+        self.tblProductosAdmin.cellClicked.connect(self.seleccionar_producto)
+        self.txtBuscarAdmin.textChanged.connect(self.cargar_productos)
+        self.cmbProductoMayoreo.currentIndexChanged.connect(self.mostrar_referencia_mayoreo)
+        self.btnGuardarMayoreo.clicked.connect(self.guardar_mayoreo)
+        self.btnQuitarMayoreo.clicked.connect(self.quitar_mayoreo)
+        self.tblMayoreo.cellClicked.connect(self.seleccionar_mayoreo)
+        self.btnAgregarVendedor.clicked.connect(self.registrar_vendedor)
+        self.btnActualizarHorario.clicked.connect(self.actualizar_vendedor)
+        self.btnEliminarVendedor.clicked.connect(self.eliminar_vendedor)
+        self.tblVendedores.cellClicked.connect(self.seleccionar_vendedor)
+        self.btnExportarExcel.clicked.connect(self.descargar_excel)
+        self.btnCambiarEstadoPedido.clicked.connect(self.cambiar_estado)
+        for c in self.db.get_categorias():
+            self.cmbCategoriaProd.addItem(c["nombre"], c["id_categoria"])
+        for p in self.db.get_proveedores():
+            self.cmbProveedorProd.addItem(p["nombre"], p["id_proveedor"])
+        self.actualizar_modo()
+        self.refrescar_todo()
+
+    def cambio_de_pestana(self, indice):
+        if self.tabAdmin.widget(indice) is self.tabCaja:
+            self.caja.recargar()
+            self.caja.txtBuscarProd.setFocus()
+
+    def cerrar_sesion(self):
+        if self.caja.carrito and QMessageBox.question(self, "Ticket sin cobrar", "Hay un ticket sin cobrar. ¿Cerrar sesión y descartarlo?") != QMessageBox.StandardButton.Yes:
+            return
+        self.close()
+        self.login.show()
+
+    def actualizar_modo(self):
+        editando = self.producto_id is not None
+        if editando:
+            self.lblModoProducto.setText(f"Editando: {self.txtNombreProd.text() or 'producto'}. Cambia los datos y presiona Guardar producto.")
+        else:
+            self.lblModoProducto.setText("Producto nuevo: llena los datos y presiona Guardar producto.")
+        self.btnEliminarProd.setEnabled(editando)
+
+    def refrescar_todo(self):
+        self.caja.recargar()
+        self.cargar_productos()
+        self.cargar_combo_mayoreo()
+        self.cargar_mayoreo()
+        self.cargar_vendedores()
+        self.cargar_tickets()
+
+    def cargar_productos(self, _valor=None):
+        productos = self.db.get_productos(self.txtBuscarAdmin.text().strip())
+        bajos = [p for p in productos if p["existencias"] <= p["stock_minimo"]]
+        self.lblAlertaStock.setText(f"{len(bajos)} producto(s) con stock bajo" if bajos else "Inventario en orden")
+        filas = [[p["id_producto"], p["codigo_sku"], p["nombre"], p["marca"], p["tono_presentacion"], p["categoria_nombre"],
+                  dinero(p["precio_compra"]), dinero(p["precio"]), p["existencias"], p["stock_minimo"], p["fecha_caducidad"] or ""] for p in productos]
+        llenar_tabla(self.tblProductosAdmin, ["ID", "SKU", "Nombre", "Marca", "Tono / Pres.", "Categoría", "Compra", "Público", "Stock", "Mín.", "Caducidad"],
+                     filas, productos, [p["existencias"] <= p["stock_minimo"] for p in productos])
+
+    def seleccionar_producto(self, fila, _col):
+        p = dato_de_fila(self.tblProductosAdmin, fila)
+        self.producto_id = p["id_producto"]
+        self.txtSku.setText(p["codigo_sku"])
+        self.txtNombreProd.setText(p["nombre"])
+        self.txtMarca.setText(p["marca"] or "")
+        self.txtTono.setText(p["tono_presentacion"] or "")
+        self.spnPrecioCompra.setValue(float(p["precio_compra"]))
+        self.spnPrecioPublico.setValue(float(p["precio"]))
+        self.spnExistencias.setValue(int(p["existencias"]))
+        self.spnStockMin.setValue(int(p["stock_minimo"]))
+        self.txtCaducidad.setText(p["fecha_caducidad"] or "")
+        self.cmbCategoriaProd.setCurrentIndex(max(self.cmbCategoriaProd.findData(p["id_categoria"]), 0))
+        self.cmbProveedorProd.setCurrentIndex(max(self.cmbProveedorProd.findData(p["id_proveedor"]), 0))
+        self.actualizar_modo()
+
+    def leer_producto(self):
+        return {
+            "codigo_sku": self.txtSku.text().strip(), "nombre": self.txtNombreProd.text().strip(),
+            "marca": self.txtMarca.text().strip() or "Genérica", "tono_presentacion": self.txtTono.text().strip() or "Estándar",
+            "precio_compra": self.spnPrecioCompra.value(), "precio": self.spnPrecioPublico.value(),
+            "existencias": self.spnExistencias.value(), "stock_minimo": self.spnStockMin.value(),
+            "fecha_caducidad": self.txtCaducidad.text().strip(), "id_categoria": self.cmbCategoriaProd.currentData(),
+            "id_proveedor": self.cmbProveedorProd.currentData(),
+        }
+
+    def validar_producto(self, d):
+        if not d["codigo_sku"] or not d["nombre"]:
+            QMessageBox.warning(self, "Faltan datos", "Escribe al menos el SKU y el nombre del producto.")
+            return False
+        if d["precio"] <= 0:
+            QMessageBox.warning(self, "Precio inválido", "El precio público debe ser mayor a cero.")
+            return False
+        if d["fecha_caducidad"]:
+            try:
+                datetime.strptime(d["fecha_caducidad"], "%Y-%m-%d")
+            except ValueError:
+                QMessageBox.warning(self, "Fecha inválida", "Escribe la caducidad como AAAA-MM-DD, por ejemplo 2027-12-31.")
+                return False
+        return True
+
+    def guardar_producto(self):
+        d = self.leer_producto()
+        if not self.validar_producto(d):
+            return
+        if self.producto_id:
+            exito, mensaje = self.db.actualizar_producto(self.producto_id, d, self.user["id_usuario"])
+        else:
+            exito, mensaje = self.db.agregar_producto(d, self.user["id_usuario"])
+        if not exito:
+            QMessageBox.warning(self, "No se pudo guardar", mensaje)
+            return
+        if not self.producto_id:
+            self.nuevo_producto()
+        self.refrescar_todo()
+        QMessageBox.information(self, "Productos", mensaje)
+
+    def eliminar_producto(self):
+        if not self.producto_id:
+            QMessageBox.information(self, "Elige un producto", "Haz clic en el producto de la tabla que quieres quitar.")
+            return
+        if QMessageBox.question(self, "Confirmar", "¿Quitar este producto del catálogo activo?") == QMessageBox.StandardButton.Yes:
+            self.db.eliminar_producto(self.producto_id)
+            self.nuevo_producto()
+            self.refrescar_todo()
+
+    def nuevo_producto(self):
+        self.producto_id = None
+        self.tblProductosAdmin.clearSelection()
+        for campo in (self.txtSku, self.txtNombreProd, self.txtMarca, self.txtTono, self.txtCaducidad):
+            campo.clear()
+        for campo in (self.spnPrecioCompra, self.spnPrecioPublico, self.spnExistencias):
+            campo.setValue(0)
+        self.spnStockMin.setValue(5)
+        self.actualizar_modo()
+
+    def cargar_combo_mayoreo(self):
+        actual = self.cmbProductoMayoreo.currentData()
+        self.cmbProductoMayoreo.blockSignals(True)
+        self.cmbProductoMayoreo.clear()
+        for p in self.db.get_productos():
+            self.cmbProductoMayoreo.addItem(f"{p['codigo_sku']} - {p['nombre']} ({p['tono_presentacion']})", p)
+        indice = next((i for i in range(self.cmbProductoMayoreo.count()) if actual and self.cmbProductoMayoreo.itemData(i)["id_producto"] == actual["id_producto"]), 0)
+        self.cmbProductoMayoreo.setCurrentIndex(indice)
+        self.cmbProductoMayoreo.blockSignals(False)
+        self.mostrar_referencia_mayoreo()
+
+    def mostrar_referencia_mayoreo(self, _indice=None):
+        p = self.cmbProductoMayoreo.currentData()
+        if p:
+            self.lblInfoMayoreo.setText(f"Público {dinero(p['precio'])}  |  Compra {dinero(p['precio_compra'])}")
+        else:
+            self.lblInfoMayoreo.setText("No hay productos")
+
+    def cargar_mayoreo(self):
+        lista = self.db.get_mayoreo()
+        filas = [[m["id_producto"], m["codigo_sku"], m["nombre"], m["tono_presentacion"], m["cantidad_minima"], dinero(m["precio"]),
+                  dinero(m["precio_mayoreo"]), dinero(m["precio"] - m["precio_mayoreo"]), m["existencias"]] for m in lista]
+        llenar_tabla(self.tblMayoreo, ["ID", "SKU", "Producto", "Tono / Pres.", "Desde (pzas)", "Público", "Mayoreo", "Ahorro por pieza", "Stock"], filas, lista)
+
+    def seleccionar_mayoreo(self, fila, _col):
+        m = dato_de_fila(self.tblMayoreo, fila)
+        for i in range(self.cmbProductoMayoreo.count()):
+            if self.cmbProductoMayoreo.itemData(i)["id_producto"] == m["id_producto"]:
+                self.cmbProductoMayoreo.setCurrentIndex(i)
+        self.spnPrecioMayoreoNuevo.setValue(float(m["precio_mayoreo"]))
+        self.spnCantMinMayoreo.setValue(int(m["cantidad_minima"]))
+
+    def guardar_mayoreo(self):
+        p = self.cmbProductoMayoreo.currentData()
+        if not p:
+            QMessageBox.information(self, "Sin productos", "Primero agrega productos al catálogo.")
+            return
+        precio = self.spnPrecioMayoreoNuevo.value()
+        if precio <= 0 or precio >= p["precio"]:
+            QMessageBox.warning(self, "Precio inválido", f"El precio de mayoreo debe ser mayor a cero y menor al precio público ({dinero(p['precio'])}).")
+            return
+        if precio < p["precio_compra"] and QMessageBox.question(
+                self, "Precio bajo el costo", "El precio de mayoreo es menor al precio de compra. ¿Guardarlo de todos modos?") != QMessageBox.StandardButton.Yes:
+            return
+        self.db.guardar_mayoreo(p["id_producto"], precio, self.spnCantMinMayoreo.value())
+        self.refrescar_todo()
+
+    def quitar_mayoreo(self):
+        p = self.cmbProductoMayoreo.currentData()
+        if p and QMessageBox.question(self, "Confirmar", "¿Quitar este producto de mayoreo? Seguirá en el catálogo de menudeo.") == QMessageBox.StandardButton.Yes:
+            self.db.quitar_mayoreo(p["id_producto"])
+            self.refrescar_todo()
+
+    def cargar_vendedores(self):
+        vendedores = self.db.get_todos_vendedores()
+        filas = [[v["id_usuario"], v["nombre_completo"], v["usuario"], v["horario_labor"]] for v in vendedores]
+        llenar_tabla(self.tblVendedores, ["ID", "Nombre completo", "Usuario", "Horario de labor"], filas, vendedores)
+
+    def seleccionar_vendedor(self, fila, _col):
+        v = dato_de_fila(self.tblVendedores, fila)
+        self.vendedor_id = v["id_usuario"]
+        self.txtNombreVendedor.setText(v["nombre_completo"])
+        self.txtUserVendedor.setText(v["usuario"])
+        self.txtPassVendedor.clear()
+        partes = v["horario_labor"].rsplit(" ", 3)
+        if len(partes) == 4:
+            self.cmbDiasLabor.setCurrentIndex(max(self.cmbDiasLabor.findText(partes[0]), 0))
+            self.timeEntrada.setTime(QtCore.QTime.fromString(partes[1], "HH:mm"))
+            self.timeSalida.setTime(QtCore.QTime.fromString(partes[3], "HH:mm"))
+
+    def texto_horario(self):
+        return f"{self.cmbDiasLabor.currentText()} {self.timeEntrada.time().toString('HH:mm')} - {self.timeSalida.time().toString('HH:mm')}"
+
+    def registrar_vendedor(self):
+        nombre = self.txtNombreVendedor.text().strip()
+        usuario = self.txtUserVendedor.text().strip()
+        clave = self.txtPassVendedor.text().strip()
+        if not nombre or not usuario or not clave:
+            QMessageBox.warning(self, "Faltan datos", "Completa nombre, usuario y contraseña.")
+            return
+        if self.timeSalida.time() <= self.timeEntrada.time():
+            QMessageBox.warning(self, "Horario inválido", "La hora de salida debe ser después de la entrada.")
+            return
+        exito, mensaje = self.db.crear_vendedor(nombre, usuario, clave, self.texto_horario())
+        if exito:
+            for campo in (self.txtNombreVendedor, self.txtUserVendedor, self.txtPassVendedor):
+                campo.clear()
+            self.cargar_vendedores()
+            QMessageBox.information(self, "Vendedores", f"{mensaje}\n{self.texto_horario()}")
+        else:
+            QMessageBox.warning(self, "No se pudo registrar", mensaje)
+
+    def actualizar_vendedor(self):
+        if not self.vendedor_id:
+            QMessageBox.information(self, "Elige un vendedor", "Selecciona un vendedor de la tabla.")
+            return
+        self.db.actualizar_vendedor(self.vendedor_id, self.texto_horario(), self.txtPassVendedor.text())
+        self.txtPassVendedor.clear()
+        self.cargar_vendedores()
+        QMessageBox.information(self, "Vendedores", f"Horario guardado: {self.texto_horario()}")
+
+    def eliminar_vendedor(self):
+        if self.vendedor_id and QMessageBox.question(self, "Confirmar", "¿Dar de baja a este vendedor?") == QMessageBox.StandardButton.Yes:
+            self.db.eliminar_vendedor(self.vendedor_id)
+            self.vendedor_id = None
+            self.cargar_vendedores()
+
+    def descargar_excel(self):
+        periodo = self.cmbPeriodoReporte.currentText()
+        os.makedirs(EXPORTS_DIR, exist_ok=True)
+        sugerido = os.path.join(EXPORTS_DIR, f"Reporte_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx")
+        ruta, _ = QFileDialog.getSaveFileName(self, "Guardar reporte", sugerido, "Excel (*.xlsx)")
+        if ruta:
+            generar_reporte_excel(self.db, periodo, ruta)
+            QMessageBox.information(self, "Reporte listo", f"Excel guardado en:\n{ruta}")
+
+    def cargar_tickets(self):
+        pedidos = self.db.get_pedidos()
+        validos = [p for p in pedidos if p["estado"] != "Cancelado"]
+        self.lblKpisAdmin.setText(f"Ventas válidas: {dinero(sum(p['total'] for p in validos))} MXN   |   Tickets válidos: {len(validos)}   |   Cancelados: {len(pedidos) - len(validos)}")
+        filas = [[p["id_pedido"], p["folio"], p["fecha"], p["cliente_nombre"], p["vendedor_nombre"], p["forma_pago"], p["estado"],
+                  dinero(p["costo_envio"]), dinero(p["total"])] for p in pedidos]
+        llenar_tabla(self.tblTicketsAdmin, ["ID", "Folio", "Fecha", "Cliente", "Vendedor", "Pago", "Estado", "Envío", "Total"], filas, pedidos,
+                     [p["estado"] == "Cancelado" for p in pedidos])
+
+    def cambiar_estado(self):
+        fila = self.tblTicketsAdmin.currentRow()
+        if fila < 0:
+            QMessageBox.information(self, "Elige un ticket", "Selecciona un ticket de la tabla.")
+            return
+        pedido = dato_de_fila(self.tblTicketsAdmin, fila)
+        nuevo = self.cmbNuevoEstadoPedido.currentText()
+        if nuevo == "Cancelado" and QMessageBox.question(
+                self, "Cancelar ticket", "Se regresarán las piezas al inventario y no podrás revertirlo. ¿Continuar?") != QMessageBox.StandardButton.Yes:
+            return
+        exito, mensaje = self.db.cambiar_estado_pedido(pedido["id_pedido"], nuevo, self.user["id_usuario"])
+        if exito:
+            self.refrescar_todo()
+        QMessageBox.information(self, "Tickets", mensaje) if exito else QMessageBox.warning(self, "Tickets", mensaje)
+
+
+
+
+def aplicar_tema_claro(app):
+    app.setStyle("Fusion")
+    paleta = QtGui.QPalette()
+    claro = QtGui.QColor("#FFFFFF")
+    texto = QtGui.QColor("#1F1B2E")
+    morado = QtGui.QColor("#7C3AED")
+    for rol, color in (
+        (QtGui.QPalette.ColorRole.Window, claro), (QtGui.QPalette.ColorRole.Base, claro), (QtGui.QPalette.ColorRole.AlternateBase, QtGui.QColor("#FAF8FF")),
+        (QtGui.QPalette.ColorRole.Text, texto), (QtGui.QPalette.ColorRole.WindowText, texto), (QtGui.QPalette.ColorRole.ButtonText, texto),
+        (QtGui.QPalette.ColorRole.Button, claro), (QtGui.QPalette.ColorRole.ToolTipBase, claro), (QtGui.QPalette.ColorRole.ToolTipText, texto),
+        (QtGui.QPalette.ColorRole.Highlight, morado), (QtGui.QPalette.ColorRole.HighlightedText, claro),
+        (QtGui.QPalette.ColorRole.PlaceholderText, QtGui.QColor("#8B86A3")),
+    ):
+        paleta.setColor(rol, color)
+    app.setPalette(paleta)
+
+
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    aplicar_tema_claro(app)
+    db = DatabaseManager()
+    login = LoginController(db)
+    login.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
